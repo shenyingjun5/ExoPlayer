@@ -51,6 +51,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -436,6 +437,15 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
   private static TrackSampleTable parseStbl(
       Track track, Atom.ContainerAtom stblAtom, GaplessInfoHolder gaplessInfoHolder)
       throws ParserException {
+    return parseStbl(track, stblAtom, gaplessInfoHolder, /* enableFastPath= */ true);
+  }
+
+  // The original per-sample path remains available for unsupported or malformed tables and for
+  // differential tests. Eligibility checks do not change the position of any atom data.
+  private static TrackSampleTable parseStbl(
+      Track track, Atom.ContainerAtom stblAtom, GaplessInfoHolder gaplessInfoHolder,
+      boolean enableFastPath) throws ParserException {
+    boolean useBulkSizes = enableFastPath && isFastStblEligible(track, stblAtom);
     SampleSizeBox sampleSizeBox;
     @Nullable Atom.LeafAtom stszAtom = stblAtom.getLeafAtomOfType(Atom.TYPE_stsz);
     if (stszAtom != null) {
@@ -552,15 +562,38 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
       sizes = new int[sampleCount];
       timestamps = new long[sampleCount];
       flags = new int[sampleCount];
+      int sizeDataStart = 0;
+      if (useBulkSizes) {
+        ParsableByteArray sizeData = ((StszSampleSizeBox) sampleSizeBox).data;
+        sizeDataStart = sizeData.getPosition();
+        ByteBuffer.wrap(sizeData.getData(), sizeDataStart, sampleCount * 4)
+            .order(ByteOrder.BIG_ENDIAN).asIntBuffer().get(sizes);
+      }
+      boolean useBulkTables = useBulkSizes && isFastTimingEligible(stblAtom, sampleCount)
+          && fillChunkOffsets(stblAtom, sizes, offsets);
+      boolean useBulkComposition = useBulkTables && ctts != null
+          && fillCompositionOffsets(stblAtom, timestamps);
+      if (ctts != null && !useBulkComposition) {
+        useBulkTables = false;
+      }
+      // The size copy has not moved stsz's cursor. If any table is malformed, use the complete
+      // original loop so exceptions leave every input cursor at the same position as before.
+      if (!useBulkTables) {
+        useBulkSizes = false;
+      }
       long offset = 0;
       int remainingSamplesInChunk = 0;
 
       for (int i = 0; i < sampleCount; i++) {
         // Advance to the next chunk if necessary.
         boolean chunkDataComplete = true;
-        while (remainingSamplesInChunk == 0 && (chunkDataComplete = chunkIterator.moveNext())) {
-          offset = chunkIterator.offset;
-          remainingSamplesInChunk = chunkIterator.numSamples;
+        if (useBulkTables) {
+          offset = offsets[i];
+        } else {
+          while (remainingSamplesInChunk == 0 && (chunkDataComplete = chunkIterator.moveNext())) {
+            offset = chunkIterator.offset;
+            remainingSamplesInChunk = chunkIterator.numSamples;
+          }
         }
         if (!chunkDataComplete) {
           Log.w(TAG, "Unexpected end of chunk data");
@@ -573,7 +606,9 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
         }
 
         // Add on the timestamp offset if ctts is present.
-        if (ctts != null) {
+        if (useBulkTables && useBulkComposition) {
+          timestampOffset = (int) timestamps[i];
+        } else if (ctts != null) {
           while (remainingSamplesAtTimestampOffset == 0 && remainingTimestampOffsetChanges > 0) {
             remainingSamplesAtTimestampOffset = ctts.readUnsignedIntToInt();
             // The BMFF spec (ISO/IEC 14496-12) states that sample offsets should be unsigned
@@ -588,7 +623,9 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
         }
 
         offsets[i] = offset;
-        sizes[i] = sampleSizeBox.readNextSampleSize();
+        if (!useBulkSizes) {
+          sizes[i] = sampleSizeBox.readNextSampleSize();
+        }
         if (sizes[i] > maximumSize) {
           maximumSize = sizes[i];
         }
@@ -620,7 +657,23 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
         }
 
         offset += sizes[i];
-        remainingSamplesInChunk--;
+        if (!useBulkTables) {
+          remainingSamplesInChunk--;
+        }
+      }
+      if (useBulkTables) {
+        // Validation guarantees the original iterator would consume each entry exactly once.
+        chunkOffsets.setPosition(16 + peekInt(chunkOffsets, 12) * 4);
+        stsc.setPosition(16 + peekInt(stsc, 12) * 12);
+        if (useBulkComposition) {
+          ctts.setPosition(16 + remainingTimestampOffsetChanges * 8);
+          remainingTimestampOffsetChanges = 0;
+          remainingSamplesAtTimestampOffset = 0;
+        }
+      }
+      if (useBulkSizes) {
+        // Bulk mode is restricted to a complete mapping covering every declared sample.
+        ((StszSampleSizeBox) sampleSizeBox).data.setPosition(sizeDataStart + sampleCount * 4);
       }
       duration = timestampTimeUnits + timestampOffset;
 
@@ -786,19 +839,34 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
         System.arraycopy(sizes, startIndex, editedSizes, sampleIndex, count);
         System.arraycopy(flags, startIndex, editedFlags, sampleIndex, count);
       }
-      for (int j = startIndex; j < endIndex; j++) {
+      if (useBulkSizes && startIndex < endIndex) {
         long ptsUs = Util.scaleLargeTimestamp(pts, C.MICROS_PER_SECOND, track.movieTimescale);
-        long timeInSegmentUs =
-            Util.scaleLargeTimestamp(
-                timestamps[j] - editMediaTime, C.MICROS_PER_SECOND, track.timescale);
-        if (canTrimSamplesWithTimestampChange(track.type)) {
-          timeInSegmentUs = max(0, timeInSegmentUs);
+        scaleEditedTimestamps(
+            timestamps, startIndex, endIndex, editMediaTime, track.timescale, ptsUs,
+            canTrimSamplesWithTimestampChange(track.type), editedTimestamps, sampleIndex);
+        if (copyMetadata) {
+          for (int j = startIndex; j < endIndex; j++) {
+            if (sizes[j] > editedMaximumSize) {
+              editedMaximumSize = sizes[j];
+            }
+          }
         }
-        editedTimestamps[sampleIndex] = ptsUs + timeInSegmentUs;
-        if (copyMetadata && editedSizes[sampleIndex] > editedMaximumSize) {
-          editedMaximumSize = sizes[j];
+        sampleIndex += endIndex - startIndex;
+      } else {
+        for (int j = startIndex; j < endIndex; j++) {
+          long ptsUs = Util.scaleLargeTimestamp(pts, C.MICROS_PER_SECOND, track.movieTimescale);
+          long timeInSegmentUs =
+              Util.scaleLargeTimestamp(
+                  timestamps[j] - editMediaTime, C.MICROS_PER_SECOND, track.timescale);
+          if (canTrimSamplesWithTimestampChange(track.type)) {
+            timeInSegmentUs = max(0, timeInSegmentUs);
+          }
+          editedTimestamps[sampleIndex] = ptsUs + timeInSegmentUs;
+          if (copyMetadata && editedSizes[sampleIndex] > editedMaximumSize) {
+            editedMaximumSize = sizes[j];
+          }
+          sampleIndex++;
         }
-        sampleIndex++;
       }
       pts += track.editListDurations[i];
     }
@@ -812,6 +880,203 @@ import org.checkerframework.checker.nullness.compatqual.NullableType;
         editedTimestamps,
         editedFlags,
         editedDurationUs);
+  }
+
+  // Mirrors Util.scaleLargeTimestamp's exact integer and double branches, including Java overflow
+  // and truncation. Hoisting the scale factor avoids recalculating it for every edited sample.
+  private static void scaleEditedTimestamps(
+      long[] timestamps, int start, int end, long editMediaTime, long timescale, long ptsUs,
+      boolean trim, long[] output, int outputStart) {
+    if (timescale >= C.MICROS_PER_SECOND && timescale % C.MICROS_PER_SECOND == 0) {
+      long factor = timescale / C.MICROS_PER_SECOND;
+      for (int i = start; i < end; i++) {
+        long scaled = (timestamps[i] - editMediaTime) / factor;
+        output[outputStart++] = ptsUs + (trim ? max(0, scaled) : scaled);
+      }
+    } else if (timescale < C.MICROS_PER_SECOND && C.MICROS_PER_SECOND % timescale == 0) {
+      long factor = C.MICROS_PER_SECOND / timescale;
+      for (int i = start; i < end; i++) {
+        long scaled = (timestamps[i] - editMediaTime) * factor;
+        output[outputStart++] = ptsUs + (trim ? max(0, scaled) : scaled);
+      }
+    } else {
+      double factor = (double) C.MICROS_PER_SECOND / timescale;
+      for (int i = start; i < end; i++) {
+        long scaled = (long) ((timestamps[i] - editMediaTime) * factor);
+        output[outputStart++] = ptsUs + (trim ? max(0, scaled) : scaled);
+      }
+    }
+  }
+
+  // Decodes only complete, consistent stco/stsc mappings. Input positions are never touched; if
+  // validation fails the original loop overwrites the temporary offsets while parsing normally.
+  private static boolean fillChunkOffsets(
+      Atom.ContainerAtom stbl, int[] sizes, long[] offsets) {
+    Atom.LeafAtom stcoAtom = stbl.getLeafAtomOfType(Atom.TYPE_stco);
+    Atom.LeafAtom stscAtom = stbl.getLeafAtomOfType(Atom.TYPE_stsc);
+    if (stcoAtom == null || stscAtom == null || sizes.length != offsets.length
+        || sizes.length == 0 || stcoAtom.data.limit() < 16 || stscAtom.data.limit() < 16) {
+      return false;
+    }
+    ParsableByteArray stco = stcoAtom.data;
+    ParsableByteArray stsc = stscAtom.data;
+    int chunkCount = peekInt(stco, 12);
+    int runCount = peekInt(stsc, 12);
+    if (chunkCount <= 0 || chunkCount > (stco.limit() - 16) / 4
+        || runCount <= 0 || runCount > (stsc.limit() - 16) / 12) {
+      return false;
+    }
+    IntBuffer chunks = ByteBuffer.wrap(stco.getData(), 16, chunkCount * 4)
+        .order(ByteOrder.BIG_ENDIAN).asIntBuffer();
+    IntBuffer runs = ByteBuffer.wrap(stsc.getData(), 16, runCount * 12)
+        .order(ByteOrder.BIG_ENDIAN).asIntBuffer();
+    int[] chunkBatch = new int[512];
+    int[] runBatch = new int[384];
+    int chunkPosition = 0;
+    int chunkLimit = 0;
+    int runPosition = 0;
+    int runLimit = 0;
+    int previousFirst = 0;
+    int previousSamples = 0;
+    int sampleIndex = 0;
+    for (int runIndex = 0; runIndex <= runCount; runIndex++) {
+      int first;
+      int samples;
+      if (runIndex == runCount) {
+        first = chunkCount + 1;
+        samples = 0;
+      } else {
+        if (runPosition == runLimit) {
+          runLimit = Math.min(runBatch.length, runs.remaining());
+          runs.get(runBatch, 0, runLimit);
+          runPosition = 0;
+        }
+        first = runBatch[runPosition++];
+        samples = runBatch[runPosition++];
+        runPosition++; // sample_description_index is ignored by the original iterator.
+        if (first <= 0 || first > chunkCount || samples <= 0) return false;
+      }
+      if (runIndex == 0) {
+        if (first != 1) return false;
+      } else {
+        if (first <= previousFirst) return false;
+        long runSamples = (long) (first - previousFirst) * previousSamples;
+        if (runSamples > sizes.length - sampleIndex) return false;
+        for (int chunk = previousFirst; chunk < first; chunk++) {
+          if (chunkPosition == chunkLimit) {
+            chunkLimit = Math.min(chunkBatch.length, chunks.remaining());
+            if (chunkLimit == 0) return false;
+            chunks.get(chunkBatch, 0, chunkLimit);
+            chunkPosition = 0;
+          }
+          long offset = chunkBatch[chunkPosition++] & 0xffffffffL;
+          for (int j = 0; j < previousSamples; j++) {
+            int size = sizes[sampleIndex];
+            if (size < 0 || offset > Long.MAX_VALUE - size) return false;
+            offsets[sampleIndex++] = offset;
+            offset += size;
+          }
+        }
+      }
+      previousFirst = first;
+      previousSamples = samples;
+    }
+    return sampleIndex == sizes.length;
+  }
+
+  // Strictly positive runs covering every sample allow pre-expansion into the output array. Signed
+  // composition offsets, including version-0 streams using signed values, match the old parser.
+  private static boolean fillCompositionOffsets(Atom.ContainerAtom stbl, long[] timestamps) {
+    Atom.LeafAtom atom = stbl.getLeafAtomOfType(Atom.TYPE_ctts);
+    if (atom == null || atom.data.limit() < 16 || timestamps.length == 0) return false;
+    ParsableByteArray data = atom.data;
+    int entries = peekInt(data, 12);
+    if (entries <= 0 || entries > (data.limit() - 16) / 8) return false;
+    IntBuffer values = ByteBuffer.wrap(data.getData(), 16, entries * 8)
+        .order(ByteOrder.BIG_ENDIAN).asIntBuffer();
+    int[] batch = new int[512];
+    int sampleIndex = 0;
+    while (values.hasRemaining()) {
+      int length = Math.min(batch.length, values.remaining());
+      values.get(batch, 0, length);
+      for (int i = 0; i < length; i += 2) {
+        int count = batch[i];
+        int offset = batch[i + 1];
+        if (count <= 0 || count > timestamps.length - sampleIndex) return false;
+        if (count == 1) {
+          timestamps[sampleIndex++] = offset;
+        } else {
+          Arrays.fill(timestamps, sampleIndex, sampleIndex + count, (long) offset);
+          sampleIndex += count;
+        }
+      }
+    }
+    return sampleIndex == timestamps.length;
+  }
+
+  // Verify the unmodified stts/stss loops cannot encounter malformed entries after bulk input is
+  // staged. Unusual but playable tables retain the original path and its warning/error behavior.
+  private static boolean isFastTimingEligible(Atom.ContainerAtom stbl, int samples) {
+    Atom.LeafAtom sttsAtom = stbl.getLeafAtomOfType(Atom.TYPE_stts);
+    if (sttsAtom == null || sttsAtom.data.limit() < 24) return false;
+    ParsableByteArray stts = sttsAtom.data;
+    int entries = peekInt(stts, 12);
+    if (entries <= 0 || entries > (stts.limit() - 16) / 8) return false;
+    long total = 0;
+    for (int i = 0, position = 16; i < entries; i++, position += 8) {
+      int count = peekInt(stts, position);
+      if (count <= 0 || (i == 0 && peekInt(stts, position + 4) < 0)) return false;
+      total += count;
+      if (total > samples) return false;
+    }
+    if (total != samples) return false;
+    Atom.LeafAtom stssAtom = stbl.getLeafAtomOfType(Atom.TYPE_stss);
+    if (stssAtom == null) return true;
+    ParsableByteArray stss = stssAtom.data;
+    if (stss.limit() < 16) return false;
+    int syncCount = peekInt(stss, 12);
+    if (syncCount < 0 || syncCount > (stss.limit() - 16) / 4) return false;
+    int previous = 0;
+    for (int i = 0, position = 16; i < syncCount; i++, position += 4) {
+      int index = peekInt(stss, position);
+      if (index <= previous || index > samples) return false;
+      previous = index;
+    }
+    return true;
+  }
+
+  private static int peekInt(ParsableByteArray data, int position) {
+    byte[] b = data.getData();
+    return ((b[position] & 255) << 24) | ((b[position + 1] & 255) << 16)
+        | ((b[position + 2] & 255) << 8) | (b[position + 3] & 255);
+  }
+
+  // stsz is a full atom: 12 byte header, fixed size, count, then big-endian entries.
+  // Restrict the shortcut to formats that never use the raw-audio rechunking adjustment.
+  private static boolean isFastStblEligible(Track track, Atom.ContainerAtom stblAtom) {
+    if (!MimeTypes.VIDEO_H264.equals(track.format.sampleMimeType)
+        && !MimeTypes.AUDIO_AAC.equals(track.format.sampleMimeType)) {
+      return false;
+    }
+    Atom.LeafAtom stsz = stblAtom.getLeafAtomOfType(Atom.TYPE_stsz);
+    if (stsz == null || stsz.data.limit() < 20) {
+      return false;
+    }
+    byte[] bytes = stsz.data.getData();
+    int fixed = ((bytes[12] & 255) << 24) | ((bytes[13] & 255) << 16)
+        | ((bytes[14] & 255) << 8) | (bytes[15] & 255);
+    int count = ((bytes[16] & 255) << 24) | ((bytes[17] & 255) << 16)
+        | ((bytes[18] & 255) << 8) | (bytes[19] & 255);
+    if (fixed != 0 || count < 0 || count > (stsz.data.limit() - 20) / 4) {
+      return false;
+    }
+    // readUnsignedIntToInt rejects values with the high bit set. Fall back before any consumption.
+    for (int position = 20, end = 20 + count * 4; position < end; position += 4) {
+      if (bytes[position] < 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean canTrimSamplesWithTimestampChange(@C.TrackType int trackType) {

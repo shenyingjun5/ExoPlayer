@@ -812,6 +812,9 @@ public final class Mp4Extractor implements Extractor, SeekMap {
    * before this sample can be used.
    */
   private static long[][] calculateAccumulatedSampleSizes(Mp4Track[] tracks) {
+    if (tracks.length == 2) {
+      return calculateTwoTrackAccumulatedSampleSizes(tracks[0].sampleTable, tracks[1].sampleTable);
+    }
     long[][] accumulatedSampleSizes = new long[tracks.length][];
     int[] nextSampleIndex = new int[tracks.length];
     long[] nextSampleTimesUs = new long[tracks.length];
@@ -844,6 +847,42 @@ public final class Mp4Extractor implements Extractor, SeekMap {
       }
     }
     return accumulatedSampleSizes;
+  }
+
+  // Equivalent to the generic head-by-head selection. Do not sort timestamps: CTTS can make
+  // presentation timestamps non-monotonic. On equal timestamps the generic loop selects track 1.
+  private static long[][] calculateTwoTrackAccumulatedSampleSizes(
+      TrackSampleTable first, TrackSampleTable second) {
+    int firstCount = first.sampleCount;
+    int secondCount = second.sampleCount;
+    long[] firstTimesUs = first.timestampsUs;
+    long[] secondTimesUs = second.timestampsUs;
+    int[] firstSizes = first.sizes;
+    int[] secondSizes = second.sizes;
+    long[] firstAccumulatedSizes = new long[firstCount];
+    long[] secondAccumulatedSizes = new long[secondCount];
+    long[][] result = new long[][] {firstAccumulatedSizes, secondAccumulatedSizes};
+    int firstIndex = 0;
+    int secondIndex = 0;
+    long accumulated = 0;
+    while (firstIndex < firstCount && secondIndex < secondCount) {
+      if (firstTimesUs[firstIndex] < secondTimesUs[secondIndex]) {
+        firstAccumulatedSizes[firstIndex] = accumulated;
+        accumulated += firstSizes[firstIndex++];
+      } else {
+        secondAccumulatedSizes[secondIndex] = accumulated;
+        accumulated += secondSizes[secondIndex++];
+      }
+    }
+    while (firstIndex < firstCount) {
+      firstAccumulatedSizes[firstIndex] = accumulated;
+      accumulated += firstSizes[firstIndex++];
+    }
+    while (secondIndex < secondCount) {
+      secondAccumulatedSizes[secondIndex] = accumulated;
+      accumulated += secondSizes[secondIndex++];
+    }
+    return result;
   }
 
   /**
